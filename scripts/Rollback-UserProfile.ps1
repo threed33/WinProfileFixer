@@ -87,8 +87,8 @@ $detachedCldFlt = $false
 
 try {
     if ($safeBoot -eq 0 -and ((Get-VolumeFilterDrivers -Volume $volumeDrive) -contains 'CldFlt')) {
-        & fltmc.exe detach CldFlt $volumeDrive 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) { $detachedCldFlt = $true }
+        $detachRes = Invoke-NativeCommand -FilePath 'fltmc.exe' -ArgumentList @('detach', 'CldFlt', $volumeDrive)
+        if ($detachRes.ExitCode -eq 0) { $detachedCldFlt = $true }
     }
 
     Write-Step "1. 原子测锁移动: $newPath -> $tmpPath"
@@ -119,6 +119,9 @@ try {
     Write-Ok '已安全回滚到迁移前状态！请重启电脑恢复正常使用。'
 } finally {
     if ($detachedCldFlt) {
-        & fltmc.exe attach CldFlt $volumeDrive 2>&1 | Out-Null
+        $attachRes = Invoke-NativeCommand -FilePath 'fltmc.exe' -ArgumentList @('attach', 'CldFlt', $volumeDrive)
+        if ($attachRes.ExitCode -ne 0) {
+            Write-Warn "重新挂载 CldFlt 未成功（重启后将自动恢复）：$($attachRes.Output.Trim())"
+        }
     }
 }

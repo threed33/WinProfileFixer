@@ -193,11 +193,11 @@ try {
             try { [System.IO.Directory]::Delete($_.FullName, $false) } catch {}
         }
         # Mirror empty dir with /XJ (strictly exclude junctions) to handle >260 char deep paths
-        & robocopy.exe $emptyDir $full /MIR /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        $null = Invoke-NativeCommand -FilePath 'robocopy.exe' -ArgumentList @($emptyDir, $full, '/MIR', '/XJ', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
         try {
             [System.IO.Directory]::Delete("\\?\$full", $true)
         } catch {
-            & cmd.exe /c "rd /s /q `"\\?\$full`"" 2>&1 | Out-Null
+            $null = Invoke-NativeCommand -FilePath 'cmd.exe' -ArgumentList @('/c', "rd /s /q `"\\?\$full`"")
         }
         if (Test-Path -LiteralPath $full) {
             Write-Warn "未能完全删除（可能有只读或被占用文件）：$full"

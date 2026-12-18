@@ -130,6 +130,313 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Format-Win32CommandLineArgument {
+    param([AllowNull()][string]$Argument)
+
+    if ($null -eq $Argument -or $Argument.Length -eq 0) {
+        return '""'
+    }
+    if ($Argument -notmatch '[\s"]') {
+        return $Argument
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashCount = 0
+    for ($i = 0; $i -lt $Argument.Length; $i++) {
+        $ch = $Argument[$i]
+        if ($ch -eq '\') {
+            $backslashCount++
+        } elseif ($ch -eq '"') {
+            if ($backslashCount -gt 0) {
+                [void]$sb.Append([char]'\', [int]($backslashCount * 2))
+                $backslashCount = 0
+            }
+            [void]$sb.Append('\"')
+        } else {
+            if ($backslashCount -gt 0) {
+                [void]$sb.Append([char]'\', [int]$backslashCount)
+                $backslashCount = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashCount -gt 0) {
+        [void]$sb.Append([char]'\', [int]($backslashCount * 2))
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function ConvertFrom-WslOutputBytes {
+    param([AllowNull()][byte[]]$Bytes)
+
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) {
+        return ''
+    }
+
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) {
+        $bodyLen = ($Bytes.Length - 2) - (($Bytes.Length - 2) % 2)
+        return [System.Text.Encoding]::Unicode.GetString($Bytes, 2, $bodyLen).Trim([char]0)
+    }
+
+    if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+        return [System.Text.Encoding]::UTF8.GetString($Bytes, 3, $Bytes.Length - 3).Trim([char]0)
+    }
+
+    $hasNul = $false
+    $hasOddNul = $false
+    for ($i = 0; $i -lt $Bytes.Length; $i++) {
+        if ($Bytes[$i] -eq 0) {
+            $hasNul = $true
+            if (($i % 2) -eq 1) {
+                $hasOddNul = $true
+                break
+            }
+        }
+    }
+    if ($hasNul -and (($Bytes.Length % 2) -eq 0 -or $hasOddNul)) {
+        $usableLen = $Bytes.Length - ($Bytes.Length % 2)
+        return [System.Text.Encoding]::Unicode.GetString($Bytes, 0, $usableLen).Trim([char]0)
+    }
+
+    try {
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        return $strictUtf8.GetString($Bytes)
+    } catch [System.Text.DecoderFallbackException] {
+        if ('System.Text.CodePagesEncodingProvider' -as [type]) {
+            [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+        }
+        $oemCp = 0
+        try {
+            $sysCpInfo = Get-SystemCodePageInfo
+            if ($null -ne $sysCpInfo -and -not [string]::IsNullOrWhiteSpace([string]$sysCpInfo.OEMCP)) {
+                $parsedCp = 0
+                if ([int]::TryParse([string]$sysCpInfo.OEMCP, [ref]$parsedCp) -and $parsedCp -gt 0 -and $parsedCp -ne 65001) {
+                    $oemCp = $parsedCp
+                }
+            }
+        } catch {
+            $oemCp = 0
+        }
+        if ($oemCp -le 0) {
+            $oemCp = [System.Globalization.CultureInfo]::InstalledUICulture.TextInfo.OEMCodePage
+        }
+        if ($oemCp -le 0) {
+            $oemCp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
+        }
+        return [System.Text.Encoding]::GetEncoding($oemCp).GetString($Bytes)
+    }
+}
+
+function Invoke-NativeCommand {
+    <#
+    .SYNOPSIS
+        安全调用原生命令，避免在 $ErrorActionPreference = 'Stop' 或 PS7+ 下因 stderr 触发终止性 NativeCommandError。
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [switch]$WslOutput
+    )
+
+    if ($null -eq $ArgumentList) {
+        $ArgumentList = @()
+    }
+
+    if ($WslOutput) {
+        $proc = $null
+        $stdoutMs = $null
+        $stderrMs = $null
+        try {
+            $resolvedPath = $FilePath
+            $appCmd = Get-Command -Name $FilePath -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $appCmd -and -not [string]::IsNullOrWhiteSpace($appCmd.Path)) {
+                $resolvedPath = $appCmd.Path
+            }
+
+            $argString = if ($ArgumentList.Count -gt 0) {
+                (@($ArgumentList | ForEach-Object { Format-Win32CommandLineArgument -Argument $_ }) -join ' ')
+            } else {
+                ''
+            }
+
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $resolvedPath
+            $psi.Arguments = $argString
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $psi.EnvironmentVariables['WSL_UTF8'] = '1'
+
+            $stdoutMs = New-Object System.IO.MemoryStream
+            $stderrMs = New-Object System.IO.MemoryStream
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            if ($null -eq $proc) {
+                throw "Failed to start process: $resolvedPath"
+            }
+            $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdoutMs)
+            $errTask = $proc.StandardError.BaseStream.CopyToAsync($stderrMs)
+            [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outTask, $errTask))
+            $proc.WaitForExit()
+            $exitCode = [int]$proc.ExitCode
+            $stdoutBytes = $stdoutMs.ToArray()
+            $stderrBytes = $stderrMs.ToArray()
+
+            $outText = ConvertFrom-WslOutputBytes -Bytes $stdoutBytes
+            $errText = ConvertFrom-WslOutputBytes -Bytes $stderrBytes
+
+            $linesList = New-Object System.Collections.Generic.List[string]
+            foreach ($segment in @($outText, $errText)) {
+                if (-not [string]::IsNullOrEmpty($segment)) {
+                    $trimmed = $segment -replace "(?:\r?\n|\r)+$", ''
+                    if ($trimmed.Length -gt 0) {
+                        foreach ($line in ($trimmed -split "\r?\n|\r")) {
+                            $linesList.Add($line)
+                        }
+                    }
+                }
+            }
+
+            $linesArr = [string[]]$linesList.ToArray()
+            $outputStr = if ($linesArr.Length -gt 0) { $linesArr -join "`r`n" } else { '' }
+            return [PSCustomObject]@{
+                ExitCode = $exitCode
+                Output   = $outputStr
+                Lines    = $linesArr
+                Error    = ''
+            }
+        } catch {
+            $errMsg = if ($_.Exception.InnerException) {
+                [string]$_.Exception.InnerException.Message
+            } else {
+                [string]$_.Exception.Message
+            }
+            return [PSCustomObject]@{
+                ExitCode = -1
+                Output   = $errMsg
+                Lines    = [string[]]@($errMsg)
+                Error    = $errMsg
+            }
+        } finally {
+            if ($null -ne $proc) { $proc.Dispose() }
+            if ($null -ne $stdoutMs) { $stdoutMs.Dispose() }
+            if ($null -ne $stderrMs) { $stderrMs.Dispose() }
+        }
+    }
+
+    $savedEap = $ErrorActionPreference
+    $nativePrefVar = Get-Variable -Name 'PSNativeCommandUseErrorActionPreference' -ErrorAction SilentlyContinue
+    $hadNativePref = ($null -ne $nativePrefVar)
+    $savedNativePref = if ($hadNativePref) { $nativePrefVar.Value } else { $null }
+
+    try {
+        $ErrorActionPreference = 'Continue'
+        if ($hadNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $false
+        }
+        $global:LASTEXITCODE = 0
+
+        try {
+            $raw = @(& $FilePath @ArgumentList 2>&1)
+        } catch {
+            $errMsg = [string]$_.Exception.Message
+            return [PSCustomObject]@{
+                ExitCode = -1
+                Output   = $errMsg
+                Lines    = [string[]]@($errMsg)
+                Error    = $errMsg
+            }
+        }
+
+        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        $linesList = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $raw) {
+            if ($null -eq $item) { continue }
+            $text = if ($item -is [System.Management.Automation.ErrorRecord]) {
+                $item.ToString()
+            } else {
+                [string]$item
+            }
+            if ($null -ne $text) {
+                $linesList.Add($text)
+            }
+        }
+        $linesArr = [string[]]$linesList.ToArray()
+        $outputStr = if ($linesArr.Length -gt 0) { $linesArr -join "`r`n" } else { '' }
+
+        return [PSCustomObject]@{
+            ExitCode = $exitCode
+            Output   = $outputStr
+            Lines    = $linesArr
+            Error    = ''
+        }
+    } finally {
+        $ErrorActionPreference = $savedEap
+        if ($hadNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $savedNativePref
+        }
+    }
+}
+
+function Test-RegistryKeyExists {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][AllowNull()][string]$Key)
+
+    if ([string]::IsNullOrWhiteSpace($Key)) { return $false }
+    $k = $Key.Trim()
+
+    if ($k -match '^(?i)Registry::.+$') {
+        $psPath = $k
+    } else {
+        $hiveMap = [ordered]@{
+            'HKEY_LOCAL_MACHINE'  = 'HKEY_LOCAL_MACHINE'
+            'HKLM'                = 'HKEY_LOCAL_MACHINE'
+            'HKEY_CURRENT_USER'   = 'HKEY_CURRENT_USER'
+            'HKCU'                = 'HKEY_CURRENT_USER'
+            'HKEY_CLASSES_ROOT'   = 'HKEY_CLASSES_ROOT'
+            'HKCR'                = 'HKEY_CLASSES_ROOT'
+            'HKEY_USERS'          = 'HKEY_USERS'
+            'HKU'                 = 'HKEY_USERS'
+            'HKEY_CURRENT_CONFIG' = 'HKEY_CURRENT_CONFIG'
+            'HKCC'                = 'HKEY_CURRENT_CONFIG'
+        }
+        $psPath = $null
+        foreach ($prefix in $hiveMap.Keys) {
+            if ($k -match "^(?i)$([regex]::Escape($prefix)):?(?:\\(.*))?$") {
+                if ($Matches.ContainsKey(1) -and -not [string]::IsNullOrEmpty($Matches[1])) {
+                    $psPath = "Registry::$($hiveMap[$prefix])\$($Matches[1])"
+                } else {
+                    $psPath = "Registry::$($hiveMap[$prefix])"
+                }
+                break
+            }
+        }
+        if ($null -eq $psPath) {
+            $psPath = $k
+        }
+    }
+
+    return [bool](Test-Path -LiteralPath $psPath -ErrorAction SilentlyContinue)
+}
+
+function Test-HasWslDistributions {
+    $lxssPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    if (-not (Test-Path -LiteralPath $lxssPath -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    $subkeys = @(Get-ChildItem -LiteralPath $lxssPath -ErrorAction SilentlyContinue)
+    foreach ($subkey in $subkeys) {
+        $distroName = Get-RegistryValueSafe -Path $subkey.PSPath -Name 'DistributionName'
+        $basePath = Get-RegistryValueSafe -Path $subkey.PSPath -Name 'BasePath'
+        if ((-not [string]::IsNullOrWhiteSpace([string]$distroName)) -or (-not [string]::IsNullOrWhiteSpace([string]$basePath))) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-RegistryValueSafe {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -317,13 +624,12 @@ function Get-UserProfileInventory {
 
 function Get-VolumeFilterDrivers {
     param([string]$Volume = 'C:')
-    $out = & fltmc.exe instances -v $Volume 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $res = Invoke-NativeCommand -FilePath 'fltmc.exe' -ArgumentList @('instances', '-v', $Volume)
+    if ($res.ExitCode -ne 0) {
         return @()
     }
     $drivers = @()
-    foreach ($line in $out) {
-        $text = [string]$line
+    foreach ($text in $res.Lines) {
         if ($text -match '^\s*([A-Za-z0-9_.-]+)\s+\d+(?:\.\d+)?\s+') {
             $name = $Matches[1]
             if ($name -notin @('Filter','------')) {
@@ -625,8 +931,9 @@ function Get-BitLockerStatus {
 
     # Tier 3: manage-bde.exe fallback with OEM codepage retry under chcp 65001 consoles
     try {
-        $out = (& manage-bde.exe -status $drive 2>&1 | Out-String)
-        if ($LASTEXITCODE -eq 0) {
+        $bdeRes = Invoke-NativeCommand -FilePath 'manage-bde.exe' -ArgumentList @('-status', $drive)
+        $out = $bdeRes.Output
+        if ($bdeRes.ExitCode -eq 0) {
             $parsed = ConvertFrom-ManageBdeOutput -RawText $out -DriveLetter $drive
             if (-not $parsed.Checked -or $out.Contains([char]0xFFFD)) {
                 $proc = $null
@@ -752,6 +1059,7 @@ function Get-SystemCodePageInfo {
 Export-ModuleMember -Function @(
     'Write-Banner', 'Write-Step', 'Write-Ok', 'Write-Warn', 'Write-Err', 'Write-Info',
     'Test-IsAdministrator', 'Get-RegistryValueSafe', 'Get-SafeBootMode',
+    'Invoke-NativeCommand', 'Test-RegistryKeyExists', 'Test-HasWslDistributions',
     'Resolve-NormalizedPath', 'Test-HasNonAscii',
     'Get-FinalPath', 'Get-ShortPath', 'Send-EnvironmentChangeBroadcast',
     'Get-FirstLinkTarget', 'Test-IsReparsePoint', 'Resolve-SidToAccountName',

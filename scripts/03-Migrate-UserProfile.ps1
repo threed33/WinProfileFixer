@@ -312,12 +312,12 @@ try {
         $activeDrivers = @(Get-VolumeFilterDrivers -Volume $volumeDrive)
         if ($activeDrivers -contains 'CldFlt') {
             Write-Step "检测到 $volumeDrive 卷挂载了 OneDrive 云文件内核锁 (CldFlt)，尝试临时分离..."
-            $detachOut = (& fltmc.exe detach CldFlt $volumeDrive 2>&1 | Out-String)
-            if ($LASTEXITCODE -eq 0) {
+            $detachRes = Invoke-NativeCommand -FilePath 'fltmc.exe' -ArgumentList @('detach', 'CldFlt', $volumeDrive)
+            if ($detachRes.ExitCode -eq 0) {
                 $detachedCldFlt = $true
                 Write-Ok "已临时分离 CldFlt（结束后自动重新挂载）。"
             } else {
-                Write-Warn "临时分离 CldFlt 未成功：$($detachOut.Trim())，继续尝试重命名..."
+                Write-Warn "临时分离 CldFlt 未成功：$($detachRes.Output.Trim())，继续尝试重命名..."
             }
         }
     }
@@ -383,7 +383,8 @@ try {
     if (-not $step1MovedToTmp) {
         Write-Ok '由于出错发生在步骤 1 测锁阶段，原目录、联接与注册表均完好无损（零改动）！'
         Write-Warn "当前挂载在 $volumeDrive 卷的内核过滤驱动："
-        & fltmc.exe instances -v $volumeDrive 2>&1 | ForEach-Object { Write-Host "  $_" }
+        $fltRes = Invoke-NativeCommand -FilePath 'fltmc.exe' -ArgumentList @('instances', '-v', $volumeDrive)
+        $fltRes.Lines | ForEach-Object { Write-Host "  $_" }
         if ($safeBoot -eq 0) {
             Write-Warn '强烈建议：按住 Shift 点重启 -> 疑难解答 -> 高级选项 -> 启动设置 -> 重启 -> 按 4 进入「安全模式」登录管理员后重跑本脚本！'
         }
@@ -414,7 +415,10 @@ try {
     Exit-Safely 1
 } finally {
     if ($detachedCldFlt) {
-        & fltmc.exe attach CldFlt $volumeDrive 2>&1 | Out-Null
+        $attachRes = Invoke-NativeCommand -FilePath 'fltmc.exe' -ArgumentList @('attach', 'CldFlt', $volumeDrive)
+        if ($attachRes.ExitCode -ne 0) {
+            Write-Warn "重新挂载 CldFlt 未成功（重启后将自动恢复）：$($attachRes.Output.Trim())"
+        }
     }
     if ($stoppedWSearch) {
         Start-Service -Name 'WSearch' -ErrorAction SilentlyContinue
@@ -468,7 +472,7 @@ $aclCheck = Test-DirectoryAclContainsSid -Path $newPath -Sid $TargetSid
 if ($aclCheck.Checked -and $aclCheck.HasAccess) {
     Write-Ok "验收 4/4：NTFS ACL 权限完整保留（$($targetProfile.Account) [$TargetSid] -> $($aclCheck.Rights)）"
 } else {
-    $aclOut = (& icacls.exe $newPath 2>&1 | Out-String)
+    $aclOut = (Invoke-NativeCommand -FilePath 'icacls.exe' -ArgumentList @($newPath)).Output
     $acctShort = ($targetProfile.Account -split '\\')[-1]
     if ((-not $aclCheck.Checked) -and ($aclOut -match [regex]::Escape($acctShort) -or $aclOut -match [regex]::Escape($TargetSid))) {
         Write-Ok "验收 4/4：NTFS ACL 权限完整保留（包含 $($targetProfile.Account)）"

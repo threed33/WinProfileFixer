@@ -94,7 +94,7 @@ $wslDistrosFixed = @()
 if (Test-Path $lxssRoot) {
     $wslExists = [bool](Get-Command wsl.exe -ErrorAction SilentlyContinue)
     if ($wslExists -and -not $DryRun) {
-        & wsl.exe --shutdown 2>&1 | Out-Null
+        $null = Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList @('--shutdown') -WslOutput
     }
     Get-ChildItem -Path $lxssRoot -ErrorAction SilentlyContinue | ForEach-Object {
         $distroName = [string](Get-RegistryValueSafe -Path $_.PSPath -Name 'DistributionName')
@@ -334,8 +334,12 @@ if ($builtInAdmin) {
         if ($DryRun) {
             Write-Warn "[DryRun] 将禁用内置管理员账户 [$($builtInAdmin.Name)]"
         } elseif ($isAdmin) {
-            & net.exe user $builtInAdmin.Name /active:no 2>&1 | Out-Null
-            Write-Ok "已关闭内置管理员账户 [$($builtInAdmin.Name)]。"
+            $netRes = Invoke-NativeCommand -FilePath 'net.exe' -ArgumentList @('user', $builtInAdmin.Name, '/active:no')
+            if ($netRes.ExitCode -eq 0) {
+                Write-Ok "已关闭内置管理员账户 [$($builtInAdmin.Name)]。"
+            } else {
+                Write-Warn "关闭内置管理员账户 [$($builtInAdmin.Name)] 失败 (ExitCode=$($netRes.ExitCode))：$($netRes.Output.Trim())"
+            }
         } else {
             Write-Warn "请以管理员身份运行：net user $($builtInAdmin.Name) /active:no"
         }
@@ -366,14 +370,14 @@ if ($storePkg) {
 
 if (-not $DryRun -and -not $SkipWslSmokeTest -and $wslDistrosFixed.Count -gt 0 -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     foreach ($distro in $wslDistrosFixed) {
-        $out = & wsl.exe -d $distro -- uname -sr 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Write-Ok "WSL2 [$distro] 实测启动通过: $out"
+        $wslRes = Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList @('-d', $distro, '--', 'uname', '-sr') -WslOutput
+        if ($wslRes.ExitCode -eq 0) {
+            Write-Ok "WSL2 [$distro] 实测启动通过: $($wslRes.Output.Trim())"
         } else {
-            Write-Err "WSL2 [$distro] 启动失败 (ExitCode=$LASTEXITCODE): $out"
+            Write-Err "WSL2 [$distro] 启动失败 (ExitCode=$($wslRes.ExitCode)): $($wslRes.Output.Trim())"
         }
     }
-    & wsl.exe --shutdown 2>&1 | Out-Null
+    $null = Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList @('--shutdown') -WslOutput
 }
 
 Write-Host ''

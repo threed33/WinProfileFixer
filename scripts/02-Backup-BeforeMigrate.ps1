@@ -48,13 +48,14 @@ Write-Ok "备份目录已就绪: $normBackup"
 
 # 1. Stop WSL cleanly before backup
 Write-Step '1. 安全关闭运行中的 WSL 实例'
-$wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
-if ($wslCmd) {
-    try {
-        & wsl.exe --shutdown 2>&1 | Out-Null
+if (-not (Test-HasWslDistributions)) {
+    Write-Info '当前用户未检测到已安装的 WSL 发行版，跳过 wsl --shutdown。'
+} elseif (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+    $wslRes = Invoke-NativeCommand -FilePath 'wsl.exe' -ArgumentList @('--shutdown') -WslOutput
+    if ($wslRes.ExitCode -eq 0) {
         Write-Ok '已执行 wsl --shutdown。'
-    } catch {
-        Write-Warn "执行 wsl --shutdown 时返回提示: $($_.Exception.Message)"
+    } else {
+        Write-Warn "执行 wsl --shutdown 返回非零退出码 ($($wslRes.ExitCode))：$($wslRes.Output.Trim())"
     }
 } else {
     Write-Info '本机未安装 WSL，跳过。'
@@ -75,13 +76,17 @@ $regExports = @(
 )
 
 foreach ($entry in $regExports) {
+    if (-not (Test-RegistryKeyExists -Key $entry.Key)) {
+        Write-Info "跳过不存在的注册表键: $($entry.Key)"
+        continue
+    }
     $outPath = Join-Path -Path $normBackup -ChildPath $entry.File
-    & reg.exe export $entry.Key $outPath /y 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $outPath)) {
+    $regRes = Invoke-NativeCommand -FilePath 'reg.exe' -ArgumentList @('export', $entry.Key, $outPath, '/y')
+    if ($regRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $outPath)) {
         $size = (Get-Item -LiteralPath $outPath).Length
         Write-Ok "已导出 $($entry.File) ($size bytes)"
     } else {
-        Write-Info "跳过不存在的注册表键: $($entry.Key)"
+        Write-Warn "导出注册表键 [$($entry.Key)] 失败 (ExitCode=$($regRes.ExitCode))：$($regRes.Output.Trim())"
     }
 }
 
@@ -103,20 +108,24 @@ $snap.Add((Get-ChildItem -LiteralPath 'C:\Users' -Force | Select-Object Name, Li
 foreach ($p in $inventory) {
     if ($p.Exists -and $p.ProfileImagePath) {
         $snap.Add("`r`n=== icacls $($p.ProfileImagePath) ===")
-        $snap.Add((& icacls.exe $p.ProfileImagePath /L 2>&1 | Out-String))
+        $icaclsRes = Invoke-NativeCommand -FilePath 'icacls.exe' -ArgumentList @($p.ProfileImagePath, '/L')
+        $snap.Add($icaclsRes.Output)
         if ($p.IsReparsePoint) {
             $snap.Add("--- fsutil reparsepoint query $($p.ProfileImagePath) ---")
-            $snap.Add((& fsutil.exe reparsepoint query $p.ProfileImagePath 2>&1 | Out-String))
+            $fsutilRes = Invoke-NativeCommand -FilePath 'fsutil.exe' -ArgumentList @('reparsepoint', 'query', $p.ProfileImagePath)
+            $snap.Add($fsutilRes.Output)
             if ($p.FinalPath -and (Test-Path -LiteralPath $p.FinalPath)) {
                 $snap.Add("--- icacls $($p.FinalPath) ---")
-                $snap.Add((& icacls.exe $p.FinalPath 2>&1 | Out-String))
+                $finalIcaclsRes = Invoke-NativeCommand -FilePath 'icacls.exe' -ArgumentList @($p.FinalPath)
+                $snap.Add($finalIcaclsRes.Output)
             }
         }
     }
 }
 
 $snap.Add("`r`n=== fltmc instances -v C: ===")
-$snap.Add((& fltmc.exe instances -v C: 2>&1 | Out-String))
+$fltmcRes = Invoke-NativeCommand -FilePath 'fltmc.exe' -ArgumentList @('instances', '-v', 'C:')
+$snap.Add($fltmcRes.Output)
 
 [System.IO.File]::WriteAllText($snapPath, ($snap -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
 Write-Ok "已写入快照文件: $snapPath"
